@@ -3,9 +3,14 @@ import serial
 import time
 import threading
 
-MIDI_DEV = "hw:1,0,0"
+MIDI_PLAY_DEV = "hw:1,0,0"   # keys, pads, PLAY, CLEAR
+MIDI_CTRL_DEV = "hw:1,0,1"   # REC, DUB
+
 UART_DEV = "/dev/serial0"
 BAUD = 31250
+INSTRUMENT_CC = 0x15
+current_program = 0
+last_sent_program = None
 
 REC_PRESS = bytes([0xB0, 0x6A, 0x00])
 REC_RELEASE = bytes([0xB0, 0x6A, 0x7F])
@@ -18,6 +23,8 @@ PLAY_RELEASE = bytes([0xB0, 0x6D, 0x7F])
 
 CLEAR_PRESS = bytes([0xB0, 0x6C, 0x00])
 CLEAR_RELEASE = bytes([0xB0, 0x6C, 0x7F])
+INSTRUMENT_CC = 0x15
+last_program = -1
 
 STATE_EMPTY = "EMPTY"
 STATE_ARM_RECORD = "ARM_RECORD"
@@ -39,6 +46,14 @@ lock = threading.Lock()
 
 ser = serial.Serial(UART_DEV, BAUD)
 
+class MidiEvent:
+    def __init__(self, time_pos, data, program):
+        self.time = time_pos
+        self.data = data
+        self.program = program
+
+def send_program(program):
+    send_midi(bytes([0xC0, program]))
 
 def send_midi(data):
     ser.write(data)
@@ -52,43 +67,38 @@ def all_notes_off():
     for ch in range(16):
         send_midi(bytes([0xB0 | ch, 123, 0]))
 
+def handle_instrument_change(data):
+    global last_program
 
-def player_thread():
-    global play_base
+    if len(data) < 3:
+        return False
 
-    while not stop_flag:
-        with lock:
-            can_play = state in (STATE_PLAYING, STATE_ARM_OVERDUB, STATE_OVERDUB)
-            length = loop_length
-            events_snapshot = sorted(list(loop_events), key=lambda x: x[0])
+    status = data[0]
+    control = data[1]
+    value = data[2]
 
-        if not can_play or length is None or not events_snapshot:
-            time.sleep(0.005)
-            continue
+    if status != 0xB0 or control != INSTRUMENT_CC:
+        return False
 
-        cycle_base = time.monotonic()
+    if value < 1:
+        value = 1
 
-        with lock:
-            play_base = cycle_base
+    program = value - 1
 
-        for t, data in events_snapshot:
-            with lock:
-                if state not in (STATE_PLAYING, STATE_ARM_OVERDUB, STATE_OVERDUB):
-                    break
+    if program > 127:
+        program = 127
 
-            wait = cycle_base + t - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
+    if last_program == program:
+        return True
 
-            with lock:
-                still_playing = state in (STATE_PLAYING, STATE_ARM_OVERDUB, STATE_OVERDUB)
+    last_program = program
 
-            if still_playing:
-                send_midi(data)
+    # Program Change ch1
+    send_midi(bytes([0xC0, program]))
 
-        remain = cycle_base + length - time.monotonic()
-        if remain > 0:
-            time.sleep(remain)
+    print("INSTRUMENT CHANGE: program", program)
+
+    return True
 
 
 def current_loop_pos(now):
@@ -106,11 +116,75 @@ def clear_loop():
     loop_length = None
     play_base = None
 
+def handle_instrument_change(data):
+    global current_program
+
+    if len(data) < 3:
+        return False
+
+    if data[0] == 0xB0 and data[1] == INSTRUMENT_CC:
+        value = data[2]
+
+        if value < 1:
+            value = 1
+
+        current_program = value - 1
+
+        if current_program > 127:
+            current_program = 127
+
+        send_midi(bytes([0xC0, current_program]))
+        print("INSTRUMENT:", current_program)
+
+        return True
+
+    return False
+
+def player_thread():
+    global play_base
+
+    while not stop_flag:
+        with lock:
+            can_play = state in (STATE_PLAYING, STATE_ARM_OVERDUB, STATE_OVERDUB)
+            length = loop_length
+            events_snapshot = sorted(list(loop_events), key=lambda x: x.time)
+
+        if not can_play or length is None or not events_snapshot:
+            time.sleep(0.005)
+            continue
+
+        cycle_base = time.monotonic()
+
+        with lock:
+            play_base = cycle_base
+
+        for event in events_snapshot:
+            t = event.time
+            data = event.data
+            program = event.program
+            with lock:
+                if state not in (STATE_PLAYING, STATE_ARM_OVERDUB, STATE_OVERDUB):
+                    break
+
+            wait = cycle_base + t - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+
+            with lock:
+                still_playing = state in (STATE_PLAYING, STATE_ARM_OVERDUB, STATE_OVERDUB)
+
+            if still_playing:
+                send_midi(bytes([0xC0, program]))
+                send_midi(data)
+
+        remain = cycle_base + length - time.monotonic()
+        if remain > 0:
+            time.sleep(remain)
+
 
 def handle_control(data):
     global state, loop_start, loop_length, play_base
 
-    # 押した瞬間は音源へ送らず無視
     if data in (REC_PRESS, OVERDUB_PRESS, PLAY_PRESS, CLEAR_RELEASE):
         return True
 
@@ -165,10 +239,6 @@ def handle_control(data):
 
         return True
 
-    if data == PLAY_PRESS:
-        return True
-
-    # PLAYボタンを離したら切替
     if data == PLAY_RELEASE:
         need_all_notes_off = False
 
@@ -207,74 +277,114 @@ def handle_control(data):
     return False
 
 
-def main():
-    global stop_flag
+def process_midi(data):
     global state, loop_start, loop_length, play_base
 
-    threading.Thread(target=player_thread, daemon=True).start()
+    if handle_control(data):
+        return
+    
+    if handle_instrument_change(data):
+        return
 
+    if handle_instrument_change(data):
+        return
+
+    now = time.monotonic()
+
+    with lock:
+        if state == STATE_ARM_RECORD and is_note_on(data):
+            loop_events.clear()
+            loop_start = now
+            loop_length = None
+            play_base = None
+            state = STATE_RECORDING
+            print("REC START BY NOTE")
+
+        elif state == STATE_ARM_OVERDUB and is_note_on(data):
+            if loop_length is not None:
+                state = STATE_OVERDUB
+                if play_base is None:
+                    play_base = now
+                print("OVERDUB START BY NOTE")
+
+        current_state = state
+        current_start = loop_start
+        current_length = loop_length
+        pos = current_loop_pos(now)
+
+    send_midi(data)
+
+    with lock:
+        if current_state == STATE_RECORDING and current_start is not None:
+            loop_events.append(MidiEvent(now - current_start, data, current_program))
+
+        elif current_state == STATE_OVERDUB and current_length is not None:
+            loop_events.append(MidiEvent(pos, data, current_program))
+            loop_events.sort(key=lambda x: x.time)
+    if is_note_on(data):
+        send_program(current_program)
+
+    send_midi(data)
+
+    print(data.hex(" ").upper())
+
+
+def midi_reader(device):
     p = subprocess.Popen(
-        ["amidi", "-p", MIDI_DEV, "-d"],
+        ["amidi", "-p", device, "-d"],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
         bufsize=1
     )
 
+    print("MIDI reader started:", device)
+
+    for line in p.stdout:
+        if stop_flag:
+            break
+
+        line = line.strip()
+        if not line:
+            continue
+
+        try:
+            data = bytes(int(x, 16) for x in line.split())
+        except ValueError:
+            continue
+
+        process_midi(data)
+
+
+def main():
+    subprocess.call(["amidi", "-p", "hw:1,0,1", "-S", "90 0C 00"])
+    global stop_flag
+
+    threading.Thread(target=player_thread, daemon=True).start()
+
+    threading.Thread(
+        target=midi_reader,
+        args=(MIDI_PLAY_DEV,),
+        daemon=True
+    ).start()
+
+    threading.Thread(
+        target=midi_reader,
+        args=(MIDI_CTRL_DEV,),
+        daemon=True
+    ).start()
+
     print("Launchkey MIDI Looper started")
+    print("Port1:", MIDI_PLAY_DEV, "keys/pads/PLAY/CLEAR")
+    print("Port2:", MIDI_CTRL_DEV, "REC/DUB")
     print("REC release : arm record / stop record")
     print("DUB release : arm overdub / stop overdub")
     print("CLEAR       : delete loop")
     print("PLAY release: stop / restart")
 
     try:
-        for line in p.stdout:
-            line = line.strip()
-            if not line:
-                continue
-
-            try:
-                data = bytes(int(x, 16) for x in line.split())
-            except ValueError:
-                continue
-
-            if handle_control(data):
-                continue
-
-            now = time.monotonic()
-
-            with lock:
-                if state == STATE_ARM_RECORD and is_note_on(data):
-                    loop_events.clear()
-                    loop_start = now
-                    loop_length = None
-                    play_base = None
-                    state = STATE_RECORDING
-                    print("REC START BY NOTE")
-
-                elif state == STATE_ARM_OVERDUB and is_note_on(data):
-                    if loop_length is not None:
-                        state = STATE_OVERDUB
-                        if play_base is None:
-                            play_base = now
-                        print("OVERDUB START BY NOTE")
-
-                current_state = state
-                current_start = loop_start
-                current_length = loop_length
-                pos = current_loop_pos(now)
-
-            send_midi(data)
-
-            with lock:
-                if current_state == STATE_RECORDING and current_start is not None:
-                    loop_events.append((now - current_start, data))
-
-                elif current_state == STATE_OVERDUB and current_length is not None:
-                    loop_events.append((pos, data))
-                    loop_events.sort(key=lambda x: x[0])
-
-            print(data.hex(" ").upper())
+        while True:
+            time.sleep(1)
 
     except KeyboardInterrupt:
         print("Stopping...")
@@ -282,7 +392,6 @@ def main():
     finally:
         stop_flag = True
         all_notes_off()
-        p.terminate()
         ser.close()
 
 
