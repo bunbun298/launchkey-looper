@@ -25,6 +25,10 @@ CLEAR_PRESS = bytes([0xB0, 0x6C, 0x00])
 CLEAR_RELEASE = bytes([0xB0, 0x6C, 0x7F])
 INSTRUMENT_CC = 0x15
 last_program = -1
+TOUCH_VOLUME_CC = 0x16
+touch_velocity = 100
+KEYBOARD_VOLUME_CC = 0x17
+keyboard_velocity = 100
 
 STATE_EMPTY = "EMPTY"
 STATE_ARM_RECORD = "ARM_RECORD"
@@ -100,6 +104,50 @@ def handle_instrument_change(data):
 
     return True
 
+def handle_touch_volume(data):
+    global touch_velocity
+
+    if len(data) < 3:
+        return False
+
+    if data[0] == 0xB0 and data[1] == TOUCH_VOLUME_CC:
+        value = data[2]
+
+        if value < 1:
+            value = 1
+        if value > 127:
+            value = 127
+
+        touch_velocity = value
+        print("TOUCH VOLUME:", touch_velocity)
+        return True
+
+    return False
+
+
+def is_touch_pad_note(data):
+    if len(data) < 3:
+        return False
+
+    status = data[0] & 0xF0
+    channel = data[0] & 0x0F
+
+    # Launchkeyのパッドは以前 99 24 63 のようにCh10で出ていたため
+    return channel == 9 and status in (0x90, 0x80)
+
+
+def apply_touch_volume(data):
+    if not is_touch_pad_note(data):
+        return data
+
+    status = data[0] & 0xF0
+
+    # 押下時 Note On は音量を固定/可変値にする
+    if status == 0x90 and data[2] > 0:
+        return bytes([data[0], data[1], touch_velocity])
+
+    # 離した時はそのまま
+    return data
 
 def current_loop_pos(now):
     if play_base is None or loop_length is None:
@@ -135,6 +183,29 @@ def handle_instrument_change(data):
 
         send_midi(bytes([0xC0, current_program]))
         print("INSTRUMENT:", current_program)
+
+        return True
+
+    return False
+
+def handle_keyboard_volume(data):
+    global keyboard_velocity
+
+    if len(data) < 3:
+        return False
+
+    if data[0] == 0xB0 and data[1] == KEYBOARD_VOLUME_CC:
+
+        value = data[2]
+
+        if value < 1:
+            value = 1
+        if value > 127:
+            value = 127
+
+        keyboard_velocity = value
+
+        print("KEYBOARD VOLUME:", keyboard_velocity)
 
         return True
 
@@ -285,12 +356,23 @@ def process_midi(data):
     
     if handle_instrument_change(data):
         return
-
-    if handle_instrument_change(data):
+    if handle_keyboard_volume(data):
         return
+    
+    if handle_touch_volume(data):
+        return
+
+    data = apply_touch_volume(data)
 
     now = time.monotonic()
 
+    # 鍵盤のNote Onだけ音量を設定値にする
+    if is_note_on(data):
+        channel = data[0] & 0x0F
+
+        # Channel 1 = keyboard
+        if channel == 0:
+            data = bytes([data[0], data[1], keyboard_velocity])
     with lock:
         if state == STATE_ARM_RECORD and is_note_on(data):
             loop_events.clear()
@@ -324,6 +406,11 @@ def process_midi(data):
     if is_note_on(data):
         send_program(current_program)
 
+    if is_note_on(data):
+        channel = data[0] & 0x0F
+        # チャンネル1(鍵盤)だけベロシティ変更
+        if channel == 0:
+            data = bytes([data[0], data[1], keyboard_velocity])
     send_midi(data)
 
     print(data.hex(" ").upper())
